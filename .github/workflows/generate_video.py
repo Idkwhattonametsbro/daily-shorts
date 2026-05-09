@@ -1,61 +1,94 @@
-import os, json, subprocess, sys
+import os, sys, json, subprocess
 import requests
 
-# 1. Get trending topic + script from Gemini (correct endpoint & response format)
-prompt_text = "Tell me the #1 trending topic on YouTube Shorts today. Then write a 30-second vertical video script about it. Keep it engaging and fast-paced. Do not include any text overlays or captions instructions."
+# Helper: safe print for logs
+def log(msg):
+    print(f"[LOG] {msg}")
 
+# ------------------------------------------------------------
+# 1. GEMINI – get trending topic + script
+# ------------------------------------------------------------
+log("Calling Gemini API...")
+
+GEMINI_KEY = os.environ['GEMINI_API_KEY']
 url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
 headers = {
     "Content-Type": "application/json",
-    "x-goog-api-key": os.environ['GEMINI_API_KEY']
+    "x-goog-api-key": GEMINI_KEY
 }
+
+prompt = (
+    "Tell me the #1 trending topic on YouTube Shorts today. "
+    "Then write a 30-second vertical video script about it. "
+    "Keep it engaging and fast-paced. No captions or text overlays."
+)
+
 payload = {
-    "contents": [{"parts": [{"text": prompt_text}]}],
+    "contents": [{"parts": [{"text": prompt}]}],
     "generationConfig": {"temperature": 0.9, "maxOutputTokens": 500}
 }
 
-resp = requests.post(url, json=payload, headers=headers)
-resp.raise_for_status()
-data = resp.json()
-
-# Extract script from Gemini's response
 try:
+    resp = requests.post(url, json=payload, headers=headers, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+
     script = data['candidates'][0]['content']['parts'][0]['text']
-except (KeyError, IndexError) as e:
-    print("ERROR: Could not parse Gemini response:", json.dumps(data, indent=2))
+    log(f"Script received: {script[:150]}...")
+except Exception as e:
+    log(f"ERROR during Gemini call: {e}")
+    if 'resp' in locals():
+        log(f"Gemini response: {resp.text}")
     sys.exit(1)
 
-print("Script:", script[:200])  # print first 200 chars for log
+# ------------------------------------------------------------
+# 2. PEXELS – get a stock video
+# ------------------------------------------------------------
+log("Fetching stock video from Pexels...")
 
-# 2. Fetch a stock video based on the first line of the script (topic keywords)
-topic_line = script.split('\n')[0]  # first line often contains the topic
-search_query = topic_line[:100]     # keep it short
+PEXELS_KEY = os.environ['PEXELS_API_KEY']
+headers = {"Authorization": PEXELS_KEY}
 
-pexels_url = "https://api.pexels.com/videos/search"
-headers = {"Authorization": os.environ['PEXELS_API_KEY']}
-resp = requests.get(pexels_url, params={"query": search_query, "per_page": 1}, headers=headers)
-resp.raise_for_status()
-videos = resp.json().get('videos', [])
-if not videos:
-    # Fallback: use a generic search if nothing found
-    resp = requests.get(pexels_url, params={"query": "nature time lapse", "per_page": 1}, headers=headers)
+search_terms = [script.split('\n')[0][:80], "trending viral", "nature time lapse"]
+
+video_url = None
+for query in search_terms:
+    resp = requests.get(
+        "https://api.pexels.com/videos/search",
+        params={"query": query, "per_page": 1, "size": "medium"},
+        headers=headers,
+        timeout=20
+    )
+    resp.raise_for_status()
     videos = resp.json().get('videos', [])
-if not videos:
-    print("ERROR: No stock videos found at all")
+    if videos:
+        video_url = videos[0]['video_files'][0]['link']
+        break
+
+if not video_url:
+    log("ERROR: No stock video found")
     sys.exit(1)
 
-video_url = videos[0]['video_files'][0]['link']
-print("Using video:", video_url)
+log(f"Using video: {video_url[:100]}...")
 
-# Download stock video
-r = requests.get(video_url)
+r = requests.get(video_url, timeout=60)
 with open("stock.mp4", "wb") as f:
     f.write(r.content)
 
-# 3. Generate TTS audio (Edge-TTS, free)
-subprocess.run(["edge-tts", "--text", script, "--voice", "en-US-JennyNeural", "--write-media", "audio.mp3"], check=True)
+# ------------------------------------------------------------
+# 3. TTS via edge-tts
+# ------------------------------------------------------------
+log("Generating voiceover...")
+subprocess.run([
+    "edge-tts", "--text", script,
+    "--voice", "en-US-JennyNeural",
+    "--write-media", "audio.mp3"
+], check=True)
 
-# 4. Combine with FFmpeg (1080x1920 portrait, loop video, trim to 30s)
+# ------------------------------------------------------------
+# 4. FFmpeg combine
+# ------------------------------------------------------------
+log("Assembling final video...")
 subprocess.run([
     "ffmpeg", "-y",
     "-stream_loop", "-1", "-i", "stock.mp4",
@@ -68,4 +101,4 @@ subprocess.run([
     "output.mp4"
 ], check=True)
 
-print("✅ Video generated successfully: output.mp4")
+log("✅ Video generated successfully!")
